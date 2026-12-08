@@ -1,5 +1,15 @@
 # Changelog
 
+<a name="2.2.0"></a>
+## 2.2.0 (2026-12-08)
+
+### Fixed
+
+-  🐛 Run queries of `knex.transaction()` in its Firebird transaction [[90df377](https://github.com/Tomas2D/knex-firebird-dialect/commit/90df377)]
+
+  Every query used to start and commit a transaction of its own, so `knex.transaction()` was not atomic and `rollback()` undid nothing. Queries now run in the transaction, and uncommitted writes become visible only on commit. Code that relied on writes persisting without `commit()` must now commit.
+-  🐛 `READ_COMMITTED` transactions use `RECORD_VERSION`, so reads no longer wait for uncommitted row versions of other transactions
+
 <a name="2.1.7"></a>
 ## 2.1.7 (2026-10-23)
 
