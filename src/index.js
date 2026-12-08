@@ -162,14 +162,16 @@ class Client_Firebird extends Client {
       return;
     }
 
-    if (connection._transaction) {
-      throw new Error("this should never happen!");
-    }
-
-    let transaction, statement;
+    // Inside knex.transaction() the connection carries its Firebird transaction;
+    // otherwise the query runs in a transaction of its own
+    const ownTransaction = !connection._transaction;
+    let transaction = connection._transaction;
+    let statement;
 
     try {
-      transaction = await connection.startTransaction();
+      if (ownTransaction) {
+        transaction = await connection.startTransaction();
+      }
       statement = await connection.prepare(transaction, sql);
       let fResponse = {
         rows: [],
@@ -208,14 +210,17 @@ class Client_Firebird extends Client {
       }
 
       await this._fixResponse(fResponse, transaction);
-      await transaction.commit();
+      if (ownTransaction) {
+        await transaction.commit();
+      }
 
       return {
         ...obj,
         response: fResponse,
       };
     } catch (e) {
-      if (transaction) {
+      // A knex transaction is rolled back by knex itself (or by its caller)
+      if (ownTransaction && transaction) {
         await transaction.rollback().catch(noop);
       }
       if (isFirebirdConnectionError(e)) {

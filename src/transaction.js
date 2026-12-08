@@ -8,11 +8,16 @@ class Transaction_Firebird extends Transaction {
   async begin(conn) {
     const transaction = await conn.startTransaction({
       isolation: this.isolationLevel || "READ_COMMITTED",
+      // The driver's READ_COMMITTED default is NO_RECORD_VERSION, where reads
+      // wait for uncommitted row versions of other transactions
+      readCommittedMode: "RECORD_VERSION",
       ...(this.readOnly && {
         accessMode: "READ_ONLY",
       }),
     });
     this._transaction = transaction;
+    // Queries run on this connection until commit/rollback join it (see _execute)
+    conn._transaction = transaction;
     return transaction;
   }
 
@@ -26,7 +31,11 @@ class Transaction_Firebird extends Transaction {
 
   async commit(conn, value) {
     this._completed = true;
-    await this._transaction.commit();
+    try {
+      await this._transaction.commit();
+    } finally {
+      conn._transaction = undefined;
+    }
     this._resolver(value);
   }
 
@@ -41,6 +50,8 @@ class Transaction_Firebird extends Transaction {
         this._rejecter(rollbackError);
         return;
       }
+    } finally {
+      conn._transaction = undefined;
     }
     if (error) {
       this._rejecter(error);
