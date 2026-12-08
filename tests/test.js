@@ -510,3 +510,143 @@ describe("Connection lifecycle", () => {
     expect(val).toBe(3);
   });
 });
+
+describe("Transactions", () => {
+  let knex;
+  const knexConfig = {
+    ...generateConfig(),
+    pool: { min: 1, max: 2 },
+  };
+  knexConfig.connection.database = knexConfig.connection.database.replace(
+    ".fdb",
+    "-transactions.fdb"
+  );
+
+  const countOpenTransactions = async () => {
+    const {
+      rows: [{ cnt }],
+    } = await knex.raw(
+      "SELECT COUNT(*) AS cnt FROM MON$TRANSACTIONS t" +
+        " JOIN MON$ATTACHMENTS a ON a.MON$ATTACHMENT_ID = t.MON$ATTACHMENT_ID" +
+        " WHERE a.MON$SYSTEM_FLAG = 0"
+    );
+    return Number(cnt);
+  };
+
+  const ids = async () =>
+    (await knex("items").select("id").orderBy("id")).map(({ id }) => id);
+
+  beforeAll(async () => {
+    knex = knexLib(knexConfig);
+    await knex.schema.createTable("items", (table) => {
+      table.integer("id").primary();
+    });
+  });
+
+  beforeEach(async () => {
+    await knex("items").del();
+  });
+
+  afterAll(async () => {
+    await knex.destroy();
+    await fs.promises.unlink(knexConfig.connection.database).catch(() => {});
+  });
+
+  it("Runs all queries of a transaction in one Firebird transaction", async () => {
+    const txIds = await knex.transaction(async (trx) => {
+      const first = await trx.raw(
+        "SELECT CURRENT_TRANSACTION AS tx FROM RDB$DATABASE"
+      );
+      const second = await trx.raw(
+        "SELECT CURRENT_TRANSACTION AS tx FROM RDB$DATABASE"
+      );
+      return [first.rows[0].tx, second.rows[0].tx];
+    });
+    expect(txIds[0]).toBe(txIds[1]);
+  });
+
+  it("Reads without waiting for uncommitted row versions", async () => {
+    const {
+      rows: [{ mode }],
+    } = await knex.transaction((trx) =>
+      trx.raw(
+        "SELECT MON$ISOLATION_MODE AS mode FROM MON$TRANSACTIONS" +
+          " WHERE MON$TRANSACTION_ID = CURRENT_TRANSACTION"
+      )
+    );
+    // 2 = READ COMMITTED RECORD_VERSION; 4 = READ CONSISTENCY, which Firebird 4
+    // forces for every READ COMMITTED transaction by default (ReadConsistency = 1).
+    // Either way reads don't wait; 3 (NO_RECORD_VERSION) would.
+    expect([2, 4]).toContain(mode);
+  });
+
+  it("Commits writes of a successful transaction", async () => {
+    await knex.transaction(async (trx) => {
+      await trx("items").insert({ id: 1 });
+      await trx("items").insert({ id: 2 });
+    });
+    expect(await ids()).toStrictEqual([1, 2]);
+  });
+
+  it("Rolls back writes of a failed transaction", async () => {
+    await expect(
+      knex.transaction(async (trx) => {
+        await trx("items").insert({ id: 1 });
+        throw new Error("boom");
+      })
+    ).rejects.toThrow("boom");
+    expect(await ids()).toStrictEqual([]);
+    expect(await countOpenTransactions()).toBe(1);
+  });
+
+  it("Rolls back writes when a statement fails", async () => {
+    await expect(
+      knex.transaction(async (trx) => {
+        await trx("items").insert({ id: 1 });
+        await trx("items").insert({ id: 1 });
+      })
+    ).rejects.toThrow();
+    expect(await ids()).toStrictEqual([]);
+  });
+
+  it("Supports explicit commit and rollback", async () => {
+    const committed = await knex.transaction();
+    await committed("items").insert({ id: 1 });
+    await committed.commit();
+
+    const rolledBack = await knex.transaction();
+    await rolledBack("items").insert({ id: 2 });
+    await rolledBack.rollback();
+
+    expect(await ids()).toStrictEqual([1]);
+    expect(await countOpenTransactions()).toBe(1);
+  });
+
+  it("Hides uncommitted writes from other connections", async () => {
+    const trx = await knex.transaction();
+    try {
+      await trx("items").insert({ id: 1 });
+      expect((await trx("items").select("id")).length).toBe(1);
+      expect(await ids()).toStrictEqual([]);
+    } finally {
+      await trx.rollback();
+    }
+  });
+
+  it("Reads blobs inside a transaction", async () => {
+    await knex.schema.createTable("trx_blobs", (table) => {
+      table.integer("id").primary();
+      table.binary("data");
+    });
+    try {
+      const data = Buffer.from("blob read in a transaction");
+      const row = await knex.transaction(async (trx) => {
+        await trx("trx_blobs").insert({ id: 1, data });
+        return trx("trx_blobs").first("data");
+      });
+      expect(row.data.equals(data)).toBe(true);
+    } finally {
+      await knex.schema.dropTable("trx_blobs");
+    }
+  });
+});
