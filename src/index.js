@@ -20,6 +20,22 @@ import * as driver from "node-firebird-driver-native";
 const DEFAULT_PING_TIMEOUT_MS = 3000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 5000;
 
+// Native clients by library path, referenced for the whole life of the process on purpose.
+// node-firebird-native-api keeps a raw pointer to every client it has created and formats the
+// message of any Firebird error (of any connection) through one of them. A client that gets
+// garbage collected after its connection closes leaves a dangling pointer there, and the next
+// error then kills the process with SIGSEGV.
+const nativeClients = new Map();
+
+const getNativeClient = (driver, libraryPath) => {
+  let client = nativeClients.get(libraryPath);
+  if (!client) {
+    client = driver.createNativeClient(libraryPath);
+    nativeClients.set(libraryPath, client);
+  }
+  return client;
+};
+
 class Client_Firebird extends Client {
   constructor(config = {}, ...args) {
     if (!config.connection) {
@@ -79,7 +95,8 @@ class Client_Firebird extends Client {
     assert(!this._connectionForTransactions);
 
     const driver = this._driver();
-    const client = driver.createNativeClient(
+    const client = getNativeClient(
+      driver,
       this.config.libraryPath || driver.getDefaultLibraryFilename()
     );
 
@@ -119,7 +136,14 @@ class Client_Firebird extends Client {
    * @returns {Promise<unknown>}
    */
   async destroyRawConnection(connection) {
-    await connection.disconnect();
+    const { client } = connection;
+    try {
+      await connection.disconnect();
+    } finally {
+      // The driver forgets the connection only after a clean disconnect. The client is shared
+      // and never freed, so it would hold on to every connection that was lost.
+      client?.attachments.delete(connection);
+    }
   }
 
   /**

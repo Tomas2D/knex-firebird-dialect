@@ -472,6 +472,57 @@ describe("Connection lifecycle", () => {
     expect(await countOpenTransactions()).toBe(1);
   });
 
+  it("Shares one native client between connections of all pools", async () => {
+    const otherKnex = knexLib(knexConfig);
+    const [first, second, other] = await Promise.all([
+      knex.client.acquireRawConnection(),
+      knex.client.acquireRawConnection(),
+      otherKnex.client.acquireRawConnection(),
+    ]);
+    try {
+      expect(second.client).toBe(first.client);
+      expect(other.client).toBe(first.client);
+
+      // Closing one connection must not affect the client of the others
+      await knex.client.destroyRawConnection(first);
+      expect(await knex.client.validateConnection(second)).toBe(true);
+      expect(await otherKnex.client.validateConnection(other)).toBe(true);
+    } finally {
+      await knex.client.destroyRawConnection(second);
+      await otherKnex.client.destroyRawConnection(other);
+      await otherKnex.destroy();
+    }
+  });
+
+  it("Forgets a connection lost during a query", async () => {
+    const lost = await knex.client.acquireRawConnection();
+    const { client: nativeClient } = lost;
+    const {
+      response: { rows },
+    } = await knex.client._query(
+      lost,
+      "SELECT CURRENT_CONNECTION AS id FROM RDB$DATABASE"
+    );
+    expect(nativeClient.attachments.has(lost)).toBe(true);
+
+    const query = knex.client._query(
+      lost,
+      "SELECT COUNT(*) FROM RDB$FIELDS a, RDB$FIELDS b, RDB$FIELDS c"
+    );
+    const failure = expect(query).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await knex.raw(
+      `DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = ${rows[0].id}`
+    );
+    await failure;
+
+    // What the pool does before it hands out the connection again
+    expect(await knex.client.validateConnection(lost)).toBe(false);
+    await knex.client.destroyRawConnection(lost).catch(() => {});
+
+    expect(nativeClient.attachments.has(lost)).toBe(false);
+  });
+
   it("Validates pooled connections", async () => {
     const connection = await knex.client.acquireConnection();
     try {
