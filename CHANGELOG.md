@@ -1,5 +1,14 @@
 # Changelog
 
+<a name="2.2.1"></a>
+## 2.2.1 (2026-12-30)
+
+### Fixed
+
+-  🐛 Share one native client between connections [[1e04a2e](https://github.com/Tomas2D/knex-firebird-dialect/commit/1e04a2e)]
+
+  Every pooled connection had its own native client. After it was garbage collected, the next Firebird error could kill the process with SIGSEGV. A connection lost during a query is now also released from memory.
+
 <a name="2.2.0"></a>
 ## 2.2.0 (2026-12-08)
 
